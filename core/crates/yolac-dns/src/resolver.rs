@@ -5,8 +5,10 @@
 //! - Auto-fastest encrypted upstream selection + 250 ms Hedged DNS failover + poisoning protection
 
 use std::collections::HashMap;
+use std::future::{poll_fn, Future};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
@@ -26,7 +28,7 @@ use crate::wire::{
     parse_dns_response, strip_https_ipv6_hints, DnsQuery, DnsRecordData, DnsResponse, QType,
 };
 
-/// Hedged DNS backup trigger: if preferred upstream hasn't answered within 250 ms, race #2 concurrently.
+/// Start another encrypted upstream after this delay while earlier attempts are pending.
 const HEDGE_DELAY: Duration = Duration::from_millis(250);
 /// Shorter read timeout for reused pooled sockets so dead NAT-aged TLS connections fail fast.
 const POOLED_TIMEOUT: Duration = Duration::from_millis(650);
@@ -394,11 +396,9 @@ impl DnsEngine {
         let existing_fut = {
             let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(n) = guard.get(&sf_key) {
-                let n = Arc::clone(n);
-                // Register waiter BEFORE releasing the lock so we never miss `notify_waiters()`!
-                Some(async move {
-                    n.notified().await;
-                })
+                // Capture the notification generation under the lock so a fast leader cannot
+                // finish before the waiter subscribes.
+                Some(Arc::clone(n).notified_owned())
             } else {
                 guard.insert(sf_key.clone(), Arc::new(Notify::new()));
                 None
@@ -443,136 +443,57 @@ impl DnsEngine {
         // (e.g. `*.plex.direct` or `*.nip.io`), we accept it instead of failing all 6 upstreams!
         let mut first_private_candidate: Option<(usize, Vec<u8>, DnsResponse)> = None;
 
-        // Hedged fast-path when >= 2 upstreams exist: fire preferred upstream #0, and if no valid
-        // answer arrives in HEDGE_DELAY (250 ms), race upstream #1 concurrently!
-        let mut skipped_second = false;
-        if count >= 2 {
-            let idx0 = start;
-            let idx1 = (start + 1) % count;
-            let up0 = &upstreams[idx0];
-            let up1 = &upstreams[idx1];
-
-            let t0 = Instant::now();
-            let fut0 = self.query_with_pool(idx0, up0, query_wire);
-            tokio::pin!(fut0);
-
-            match tokio::time::timeout(HEDGE_DELAY, &mut fut0).await {
-                Ok(Ok(resp_wire)) => {
-                    if let Some(done) = self.evaluate_upstream_reply(
-                        idx0,
-                        t0.elapsed(),
-                        query,
-                        query_wire,
-                        resp_wire,
-                        &mut first_private_candidate,
-                    ) {
-                        return done;
-                    }
-                }
-                Ok(Err(_)) => {
-                    // Immediate error on primary -> fall straight into backup loop starting at idx1
-                }
-                Err(_) => {
-                    // Primary exceeded 250ms -> hedge concurrently against secondary upstream!
-                    skipped_second = true;
-                    let t1 = Instant::now();
-                    let fut1 = self.query_with_pool(idx1, up1, query_wire);
-                    tokio::pin!(fut1);
-
-                    let mut done0 = false;
-                    let mut done1 = false;
-                    while !done0 || !done1 {
-                        tokio::select! {
-                            res0 = &mut fut0, if !done0 => {
-                                done0 = true;
-                                if let Ok(resp_wire) = res0 {
-                                    if let Some(done) = self.evaluate_upstream_reply(
-                                        idx0, t0.elapsed(), query, query_wire, resp_wire, &mut first_private_candidate,
-                                    ) {
-                                        return done;
-                                    }
-                                }
-                            }
-                            res1 = &mut fut1, if !done1 => {
-                                done1 = true;
-                                if let Ok(resp_wire) = res1 {
-                                    if let Some(done) = self.evaluate_upstream_reply(
-                                        idx1, t1.elapsed(), query, query_wire, resp_wire, &mut first_private_candidate,
-                                    ) {
-                                        return done;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Failover over remaining upstreams in concurrent pairs so dead DoT/IPv6 paths
-        // never stall queries linearly (`~5s` worst-case vs `~12.75s` sequential).
-        let mut offset = if count == 1 {
-            0
-        } else if skipped_second {
-            2
-        } else {
-            1
+        let mut remaining = (0..count).map(|offset| (start + offset) % count).peekable();
+        let upstreams = &upstreams;
+        let start_query = |idx| async move {
+            let started = Instant::now();
+            let reply = self.query_with_pool(idx, &upstreams[idx], query_wire).await;
+            (idx, started.elapsed(), reply)
         };
-        while offset < count {
-            if offset + 1 < count {
-                let idx_a = (start + offset) % count;
-                let idx_b = (start + offset + 1) % count;
-                let t_a = Instant::now();
-                let t_b = Instant::now();
-                let fut_a = self.query_with_pool(idx_a, &upstreams[idx_a], query_wire);
-                let fut_b = self.query_with_pool(idx_b, &upstreams[idx_b], query_wire);
-                tokio::pin!(fut_a);
-                tokio::pin!(fut_b);
+        let mut pending = Vec::new();
+        let mut next_attempt = tokio::time::Instant::now();
 
-                let mut done_a = false;
-                let mut done_b = false;
-                while !done_a || !done_b {
-                    tokio::select! {
-                        res_a = &mut fut_a, if !done_a => {
-                            done_a = true;
-                            if let Ok(resp_wire) = res_a {
-                                if let Some(done) = self.evaluate_upstream_reply(
-                                    idx_a, t_a.elapsed(), query, query_wire, resp_wire, &mut first_private_candidate,
-                                ) {
-                                    return done;
-                                }
-                            }
-                        }
-                        res_b = &mut fut_b, if !done_b => {
-                            done_b = true;
-                            if let Ok(resp_wire) = res_b {
-                                if let Some(done) = self.evaluate_upstream_reply(
-                                    idx_b, t_b.elapsed(), query, query_wire, resp_wire, &mut first_private_candidate,
-                                ) {
-                                    return done;
-                                }
-                            }
+        loop {
+            if pending.is_empty() {
+                let Some(idx) = remaining.next() else {
+                    break;
+                };
+                pending.push(Box::pin(start_query(idx)));
+                next_attempt = tokio::time::Instant::now() + HEDGE_DELAY;
+            }
+
+            let completed = poll_fn(|cx| {
+                for (slot, query) in pending.iter_mut().enumerate() {
+                    if let Poll::Ready(reply) = query.as_mut().poll(cx) {
+                        return Poll::Ready((slot, reply));
+                    }
+                }
+                Poll::Pending
+            });
+
+            tokio::select! {
+                biased;
+                (slot, (idx, elapsed, reply)) = completed => {
+                    drop(pending.swap_remove(slot));
+                    if let Ok(resp_wire) = reply {
+                        if let Some(done) = self.evaluate_upstream_reply(
+                            idx,
+                            elapsed,
+                            query,
+                            query_wire,
+                            resp_wire,
+                            &mut first_private_candidate,
+                        ) {
+                            return done;
                         }
                     }
                 }
-                offset += 2;
-            } else {
-                let idx = (start + offset) % count;
-                let upstream = &upstreams[idx];
-                let started = Instant::now();
-                if let Ok(resp_wire) = self.query_with_pool(idx, upstream, query_wire).await {
-                    if let Some(done) = self.evaluate_upstream_reply(
-                        idx,
-                        started.elapsed(),
-                        query,
-                        query_wire,
-                        resp_wire,
-                        &mut first_private_candidate,
-                    ) {
-                        return done;
+                _ = tokio::time::sleep_until(next_attempt), if remaining.peek().is_some() => {
+                    if let Some(idx) = remaining.next() {
+                        pending.push(Box::pin(start_query(idx)));
+                        next_attempt = tokio::time::Instant::now() + HEDGE_DELAY;
                     }
                 }
-                offset += 1;
             }
         }
 
@@ -925,6 +846,53 @@ impl DnsEngine {
             upstream_count: self.upstream_count(),
             active_upstream_name: self.active_upstream_name(),
             active_upstream_rtt_ms: self.active_upstream_rtt_ms.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+    use std::io;
+    use std::net::SocketAddr;
+
+    use tokio::net::TcpStream;
+
+    use super::*;
+    use crate::upstream::BoxFuture;
+
+    #[tokio::test]
+    async fn tries_third_upstream_while_first_two_are_still_pending() {
+        struct StalledDialer {
+            backup: SocketAddr,
+            backup_started: Notify,
+        }
+
+        impl UpstreamDialer for StalledDialer {
+            fn connect(&self, addr: SocketAddr) -> BoxFuture<'_, io::Result<TcpStream>> {
+                if addr == self.backup {
+                    self.backup_started.notify_one();
+                }
+                Box::pin(pending())
+            }
+        }
+
+        let mut config = DnsConfig::default();
+        config.upstreams.truncate(3);
+        config.upstream_timeout = Duration::from_secs(10);
+        let backup = &config.upstreams[2];
+        let dialer = Arc::new(StalledDialer {
+            backup: SocketAddr::new(backup.bootstrap_ip, backup.port),
+            backup_started: Notify::new(),
+        });
+        let dns = DnsEngine::new(config, Arc::new(Blocklist::empty()), Some(dialer.clone()));
+        let query = build_dns_query(1, "example.com", QType::A);
+
+        tokio::select! {
+            _ = dns.resolve(&query) => panic!("stalled upstreams should not resolve the query"),
+            result = tokio::time::timeout(Duration::from_secs(2), dialer.backup_started.notified()) => {
+                result.expect("fallback must start before the previous attempts time out");
+            }
         }
     }
 }

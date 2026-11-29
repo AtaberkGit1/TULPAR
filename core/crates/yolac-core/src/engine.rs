@@ -495,7 +495,7 @@ mod tests {
         use crate::health::{ModuleHealthStatus, ModuleId};
         use crate::updater::{APP_VERSION, SECURITY_WARNING_TR};
 
-        assert_eq!(APP_VERSION, "0.5.0");
+        assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
         assert!(SECURITY_WARNING_TR.contains("TULPAR'ı"));
 
         let engine = YolacEngine::new(YolacConfig::mobile_android(), None);
