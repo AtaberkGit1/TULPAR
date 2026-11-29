@@ -1,6 +1,6 @@
 [package]
 name = "yolac-linux"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 license = "MIT"
 description = "TULPAR Zero-Dependency Linux Engine (Pure-Rust Netlink NFQUEUE + Raw Socket DPI Bypass + Transparent Encrypted DNS + Ad-Blocker)"

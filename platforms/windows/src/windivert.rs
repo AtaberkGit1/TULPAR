@@ -179,21 +179,23 @@ struct PendingFlow {
 #[derive(Debug, Clone)]
 pub enum PqAdvance {
     Waiting,
+    Forward(Vec<OutgoingPacket>),
     Ready {
-        template_pkt: Vec<u8>,
+        originals: Vec<OutgoingPacket>,
         payload: Vec<u8>,
     },
 }
 
 #[derive(Debug, Clone)]
 struct PqStreamBuf {
-    start_seq: u32,
     next_seq: u32,
     expected_len: usize,
-    template_pkt: Vec<u8>,
+    originals: Vec<OutgoingPacket>,
     payload: Vec<u8>,
     started: Instant,
 }
+
+const PQ_REASSEMBLY_TIMEOUT: Duration = Duration::from_millis(450);
 
 pub struct FlowTracker {
     hash_builder: RandomState,
@@ -233,13 +235,13 @@ impl FlowTracker {
         }
     }
 
-    pub fn begin_pq_stream(
+    fn begin_pq_stream(
         &self,
         local_port: u16,
         dst: SocketAddr,
         seq: u32,
         expected_len: usize,
-        template_pkt: &[u8],
+        packet: (&[u8], WinDivertAddress),
         first_payload: &[u8],
     ) -> bool {
         let key = self.flow_key(local_port, dst.ip(), dst.port());
@@ -254,28 +256,15 @@ impl FlowTracker {
         let Ok(mut guard) = self.pq_streams.lock() else {
             return false;
         };
-        if let Some(prev) = guard.get(&key) {
-            if prev.start_seq == seq {
-                // Retransmission of initial PQ segment: stop delaying and let normal path send immediately.
-                guard.remove(&key);
-                drop(guard);
-                self.mark_pq_bypass(key);
-                return false;
-            }
-        }
-        guard.retain(|_, v| v.started.elapsed() < Duration::from_millis(450));
-        if guard.len() >= 64 {
-            if let Some(&evict) = guard.keys().next() {
-                guard.remove(&evict);
-            }
+        if guard.contains_key(&key) || guard.len() >= 64 {
+            return false;
         }
         guard.insert(
             key,
             PqStreamBuf {
-                start_seq: seq,
                 next_seq: seq.wrapping_add(first_payload.len() as u32),
-                expected_len: expected_len.min(16_389),
-                template_pkt: template_pkt.to_vec(),
+                expected_len,
+                originals: vec![passthrough_pkt(packet.0.to_vec(), packet.1)],
                 payload: first_payload.to_vec(),
                 started: Instant::now(),
             },
@@ -283,45 +272,58 @@ impl FlowTracker {
         true
     }
 
-    pub fn advance_pq_stream(
+    fn advance_pq_stream(
         &self,
         local_port: u16,
         dst: SocketAddr,
         seq: u32,
+        packet: (&[u8], WinDivertAddress),
         seg: &[u8],
     ) -> Option<PqAdvance> {
         let key = self.flow_key(local_port, dst.ip(), dst.port());
         let mut guard = self.pq_streams.lock().ok()?;
         let entry = guard.get_mut(&key)?;
-        if entry.started.elapsed() > Duration::from_millis(450) {
-            guard.remove(&key);
+        let room = entry.expected_len - entry.payload.len();
+        if entry.started.elapsed() >= PQ_REASSEMBLY_TIMEOUT
+            || seq != entry.next_seq
+            || seg.len() > room
+            || entry.originals.len() >= 32
+        {
+            let mut originals = guard.remove(&key)?.originals;
             drop(guard);
             self.mark_pq_bypass(key);
-            return None;
+            originals.push(passthrough_pkt(packet.0.to_vec(), packet.1));
+            return Some(PqAdvance::Forward(originals));
         }
-        if seq != entry.next_seq {
-            guard.remove(&key);
-            drop(guard);
-            self.mark_pq_bypass(key);
-            return None;
-        }
-        let room = entry.expected_len.saturating_sub(entry.payload.len());
-        if room > 0 {
-            let take = seg.len().min(room);
-            entry.payload.extend_from_slice(&seg[..take]);
-        } else {
-            entry.payload.extend_from_slice(seg);
-        }
+
+        entry.originals.push(passthrough_pkt(packet.0.to_vec(), packet.1));
+        entry.payload.extend_from_slice(seg);
         entry.next_seq = entry.next_seq.wrapping_add(seg.len() as u32);
-        if entry.payload.len() >= entry.expected_len {
+        if entry.payload.len() == entry.expected_len {
             let finished = guard.remove(&key)?;
             Some(PqAdvance::Ready {
-                template_pkt: finished.template_pkt,
+                originals: finished.originals,
                 payload: finished.payload,
             })
         } else {
             Some(PqAdvance::Waiting)
         }
+    }
+
+    fn expire_pq_streams(&self) -> Vec<OutgoingPacket> {
+        let Ok(mut guard) = self.pq_streams.lock() else {
+            return Vec::new();
+        };
+        let mut originals = Vec::new();
+        guard.retain(|key, stream| {
+            if stream.started.elapsed() < PQ_REASSEMBLY_TIMEOUT {
+                return true;
+            }
+            self.mark_pq_bypass(*key);
+            originals.append(&mut stream.originals);
+            false
+        });
+        originals
     }
 
     /// Returns `true` ONLY on the first handshake packet of a UDP flow (cooldown 30s),
@@ -873,6 +875,39 @@ impl WindowsPacketEngine {
             }
 
             let send_handle = Arc::new(RwLock::new(raw_handle_addr));
+            // Flush held packets even if the client sends no continuation or retransmission.
+            {
+                let flows = Arc::clone(&flows);
+                let api = Arc::clone(&thread_api);
+                let send_handle = Arc::clone(&send_handle);
+                let stop = Arc::clone(&stop_flag);
+                rt.spawn(async move {
+                    let mut tick = tokio::time::interval(Duration::from_millis(50));
+                    while !stop.load(Ordering::Relaxed) {
+                        tick.tick().await;
+                        let expired = flows.expire_pq_streams();
+                        if expired.is_empty() {
+                            continue;
+                        }
+                        if let Ok(handle) = send_handle.read() {
+                            if *handle == 0 {
+                                break;
+                            }
+                            for packet in expired {
+                                unsafe {
+                                    let _ = (api.send)(
+                                        *handle as *mut c_void,
+                                        packet.bytes.as_ptr().cast(),
+                                        packet.bytes.len() as u32,
+                                        std::ptr::null_mut(),
+                                        &packet.addr,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+            }
             let dns_sem = Arc::new(tokio::sync::Semaphore::new(64));
             let mut batch_buf = vec![0u8; 65_536 * 8];
             let mut batch_addrs = vec![WinDivertAddress::default(); 16];
@@ -1586,27 +1621,30 @@ fn process_outbound_inner(
                         tcp.src_port,
                         dst,
                         tcp.seq,
+                        (pkt, addr),
                         tcp.payload,
                     ) {
                         match pq_res {
                             PqAdvance::Waiting => return vec![],
+                            PqAdvance::Forward(originals) => return originals,
                             PqAdvance::Ready {
-                                template_pkt,
+                                originals,
                                 payload: full_payload,
                             } => {
+                                let template = &originals[0];
                                 if let (Some(tip), Some(ch)) = (
-                                    parse_ip_packet(&template_pkt),
+                                    parse_ip_packet(&template.bytes),
                                     parse_client_hello(&full_payload),
                                 ) {
                                     if let Some(ttcp) = parse_tcp(tip.payload) {
                                         if let Some(out) = desync_tls_hello(
-                                            &template_pkt,
+                                            &template.bytes,
                                             tip.version == 6,
                                             tip.dst_ip,
                                             ttcp.src_port,
                                             dst,
                                             ttcp.seq,
-                                            addr,
+                                            template.addr,
                                             &full_payload,
                                             ch,
                                             adaptive,
@@ -1618,7 +1656,7 @@ fn process_outbound_inner(
                                         }
                                     }
                                 }
-                                return vec![passthrough(pkt.to_vec(), addr)];
+                                return originals;
                             }
                         }
                     }
@@ -1633,7 +1671,7 @@ fn process_outbound_inner(
                                 dst,
                                 tcp.seq,
                                 expected_len,
-                                pkt,
+                                (pkt, addr),
                                 tcp.payload,
                             )
                         {
@@ -2663,6 +2701,68 @@ mod tests {
         assert!(unpacked[0].1.is_outbound());
         assert_eq!(unpacked[1].0, p2.as_slice());
         assert!(!unpacked[1].1.is_outbound());
+    }
+
+    #[test]
+    fn forwards_original_tls_segments_when_reassembly_cannot_be_applied() {
+        let (rt, dns, adaptive) = test_runtime_and_engines(DpiStrategy::TurkeyDesyncAuto);
+        let calibrator = TtlCalibrator::default();
+        let portal = CaptivePortalMonitor::default();
+        let mut outbound = WinDivertAddress::default();
+        outbound.set_outbound();
+        let packet = |seq, bytes: &[u8]| {
+            build_ipv4_tcp_packet(
+                Ipv4Addr::new(192, 0, 2, 1),
+                Ipv4Addr::new(198, 51, 100, 2),
+                55000,
+                443,
+                seq,
+                1,
+                ParsedTcp::ACK | ParsedTcp::PSH,
+                65535,
+                64,
+                1,
+                &[],
+                bytes,
+            )
+        };
+        let hello = sample_tls_client_hello("example.test");
+        let first = packet(1000, &hello[..12]);
+        let mut with_trailing_record = hello[12..].to_vec();
+        with_trailing_record.extend_from_slice(&[0x14, 0x03, 0x03, 0, 1, 1]);
+        let mut invalid_hello = hello[12..].to_vec();
+        invalid_hello[31..33].copy_from_slice(&[0xff, 0xff]);
+
+        for (seq, continuation) in [
+            (1012, with_trailing_record.as_slice()),
+            (1012, invalid_hello.as_slice()),
+            (1013, &hello[12..]),
+        ] {
+            let flows = FlowTracker::default();
+            let process = |pkt: &[u8]| {
+                process_packet_with_tracker(pkt, outbound, &rt, &dns, &adaptive, &calibrator, &flows, &portal)
+            };
+            assert!(process(&first).is_empty());
+            let second = packet(seq, continuation);
+            let forwarded = process(&second);
+            assert_eq!(forwarded.len(), 2);
+            assert_eq!(forwarded[0].bytes, first);
+            assert_eq!(forwarded[1].bytes, second);
+            assert!(forwarded.iter().all(|pkt| pkt.checksum == ChecksumAction::Passthrough));
+        }
+
+        let flows = FlowTracker::default();
+        let dst = SocketAddr::from(([198, 51, 100, 2], 443));
+        assert!(flows.begin_pq_stream(55000, dst, 1000, hello.len(), (&first, outbound), &hello[..12]));
+        assert!(flows.expire_pq_streams().is_empty());
+        let key = flows.flow_key(55000, dst.ip(), dst.port());
+        flows.pq_streams.lock().unwrap().get_mut(&key).unwrap().started -= PQ_REASSEMBLY_TIMEOUT;
+        let expired = flows.expire_pq_streams();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].bytes, first);
+        assert!(expired[0].addr.is_outbound());
+        assert!(flows.expire_pq_streams().is_empty());
+        assert!(!flows.begin_pq_stream(55000, dst, 1000, hello.len(), (&first, outbound), &hello[..12]));
     }
 
     #[test]
