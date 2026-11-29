@@ -1,6 +1,6 @@
 //! Explicit Windows Administrator privilege check & UAC elevation trigger.
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 pub fn is_elevated() -> bool {
     use std::mem::size_of;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -28,7 +28,8 @@ pub fn is_elevated() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+// Keep unit tests independent of runner privileges and prevent them from starting the driver.
+#[cfg(any(not(windows), test))]
 pub fn is_elevated() -> bool {
     false
 }
