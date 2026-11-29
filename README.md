@@ -32,6 +32,10 @@ TULPAR fiziksel internet hattınızı hızlandıran bir araç değildir; aşağ�
 
 ---
 
+## v0.6.1 Windows Filtre Düzeltmesi
+
+- WinDivert 2.2.2 ile uyumsuz filtre ifadesi düzeltildi. Windows paket filtresi TLS el sıkışmalarını ve Roblox oyun bağlantısının ilk UDP paketlerini yeniden yakalıyor.
+
 ## v0.6.0 Bağlantı Düzeltmeleri
 
 - Şifreli DNS, erişilemeyen sunucuların zaman aşımını beklemeden sıradaki yapılandırılmış sunucuyu dener.
@@ -84,7 +88,7 @@ Ayrıntılar için:
 
 | Platform / Bileşen | Paket Formatı | Uygulama Durumu | Hedef OS / Dağıtım Notu |
 |---|---|---|---|
-| **Ortak Rust Çekirdeği (`core/`)** | Statik/Dinamik Kütüphane + CLI | Tamamlandı (`v0.6.0`) | Windows, Android ve Linux tarafından paylaşılır |
+| **Ortak Rust Çekirdeği (`core/`)** | Statik/Dinamik Kütüphane + CLI | Tamamlandı (`v0.6.1`) | Windows, Android ve Linux tarafından paylaşılır |
 | **Windows (`platforms/windows`)** | `tulpar.exe` / `tulpar-windows-x64.zip` | Tamamlandı (PerMonitorV2 HiDPI `#000000` UI, Sistem Tepsisi, Tanılama & TCP Onarımı, WinDivert 2.2.2 in-kernel filtre + SHA-256 doğrulama) | Tek dosya `tulpar.exe` (imzalı WinDivert gömülü & doğrulamalı) veya `.zip` paketi |
 | **Android (`platforms/android`)** | `tulpar.apk` | Tamamlandı (Kotlin `VpnService`, Split-Tunneling, Canlı Ağ/DNS Tanılama, Hızlı Ayarlar Kutucuğu, Always-On VPN, Atomik IPv4↔IPv6 TUN, Android 15 Edge-to-Edge, JNI) | Android 8.0+ (API 26+, `arm64-v8a` & `x86_64`) |
 | **Linux (`platforms/linux`)** | `tulpar-linux-x64` / `.tar.gz` | Tamamlandı (Saf Rust Netlink `NFQUEUE` + `IPPROTO_RAW`, sıfır C `.so` bağımlılığı, `nftables` + `iptables` fallback, `fail-open` bypass, şeffaf DNS `:5354`, Zapret/nfqws çakışma onarımı, `systemd`) | Statik ikili dosya — tüm 64-bit Linux dağıtımları (Ubuntu, Debian, Arch, Fedora, Mint, SteamOS, Alpine vb.) |

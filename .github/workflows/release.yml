@@ -40,7 +40,9 @@ jobs:
           if ($sysHash -ne "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2") { throw "WinDivert64.sys SHA-256 mismatch: $sysHash" }
           $env:TULPAR_WINDIVERT_DIR = (Resolve-Path "wd/WinDivert-2.2.2-A/x64").Path
           cargo test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/release/tulpar.exe dist/tulpar.exe
           Copy-Item target/release/tulpar.exe tulpar.exe

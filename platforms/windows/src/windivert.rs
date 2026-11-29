@@ -13,7 +13,7 @@
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 #[cfg(windows)]
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{c_char, c_void, CStr};
 use std::hash::BuildHasher;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +45,43 @@ use yolac_net::{probe_ipv6_leak_mode, Ipv6LeakMode, NoopProtector};
 use crate::dns_guard::{build_dns_reply_l3, flush_windows_dns_cache};
 #[cfg(windows)]
 use crate::net_optimizer::cleanup_stale_windivert_service;
+
+// WinDivert 2.2 permits NOT only before an individual field test.
+#[cfg(windows)]
+const PRIMARY_PACKET_FILTER: &CStr = c"not loopback and (\
+    (outbound and (\
+        (tcp.DstPort == 443 and (\
+            (tcp.Syn and not tcp.Ack) or \
+            (tcp.PayloadLength > 0 and (\
+                tcp.PayloadLength < 5 or tcp.Payload[0] != 0x17 or tcp.Payload[1] != 0x03 or \
+                tcp.Payload[2] < 0x01 or tcp.Payload[2] > 0x04)))) or \
+        (tcp.DstPort == 80 and ((tcp.Syn and not tcp.Ack) or \
+            (tcp.PayloadLength >= 16 and (tcp.Payload[0] == 0x47 or tcp.Payload[0] == 0x50 or \
+                tcp.Payload[0] == 0x48 or tcp.Payload[0] == 0x44 or tcp.Payload[0] == 0x4F)))) or \
+        udp.DstPort == 53 or tcp.DstPort == 53 or tcp.DstPort == 853 or udp.DstPort == 443 or \
+        (udp.DstPort >= 10000 and udp.PayloadLength == 74 and udp.Payload[0] == 0x00 and \
+            udp.Payload[1] == 0x01 and udp.Payload[2] == 0x00 and udp.Payload[3] == 0x46) or \
+        ((udp.DstPort >= 10000 or udp.DstPort == 3478 or udp.DstPort == 5349 or udp.DstPort == 1400 or \
+            (udp.DstPort >= 596 and udp.DstPort <= 599)) and udp.PayloadLength >= 20 and \
+            udp.Payload[0] == 0x00 and udp.Payload[1] == 0x01 and udp.Payload[4] == 0x21 and \
+            udp.Payload[5] == 0x12 and udp.Payload[6] == 0xA4 and udp.Payload[7] == 0x42) or \
+        (udp.DstPort >= 49152 and udp.PayloadLength >= 17 and udp.Payload[0] == 0x05 and \
+            udp.Payload[1] == 0x00 and udp.Payload[2] == 0xFF and udp.Payload[3] == 0xFF and \
+            udp.Payload[4] == 0x00 and udp.Payload[5] == 0xFE))) or \
+    (inbound and (\
+        (tcp.SrcPort == 443 and (tcp.Syn or tcp.Rst or tcp.Fin or \
+            (tcp.PayloadLength >= 6 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and \
+                tcp.Payload[5] == 0x02))) or \
+        (tcp.SrcPort == 80 and (tcp.Syn or tcp.Rst or tcp.Fin or \
+            (tcp.PayloadLength >= 16 and tcp.Payload[0] == 0x48 and tcp.Payload[1] == 0x54 and \
+                tcp.Payload[2] == 0x54 and tcp.Payload[3] == 0x50 and tcp.Payload[9] == 0x33))))))";
+
+#[cfg(windows)]
+const FALLBACK_PACKET_FILTER: &CStr = c"not loopback and (\
+    (outbound and (tcp.DstPort == 443 or tcp.DstPort == 80 or udp.DstPort == 53 or \
+        tcp.DstPort == 53 or tcp.DstPort == 853 or udp.DstPort == 443 or udp.DstPort == 3478 or \
+        udp.DstPort == 5349 or udp.DstPort == 1400 or (udp.DstPort >= 596 and udp.DstPort <= 599))) or \
+    (inbound and (tcp.SrcPort == 443 or tcp.SrcPort == 80) and (tcp.Syn or tcp.Rst or tcp.Fin)))";
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -555,6 +592,22 @@ mod loader {
         p_addr: *mut WinDivertAddress,
         flags: u64,
     ) -> i32;
+    #[cfg(all(test, has_embedded_windivert))]
+    type WinDivertHelperCompileFilterFn = unsafe extern "C" fn(
+        filter: *const c_char,
+        layer: u32,
+        object: *mut c_char,
+        object_len: u32,
+        error: *mut *const c_char,
+        error_pos: *mut u32,
+    ) -> i32;
+    #[cfg(all(test, has_embedded_windivert))]
+    type WinDivertHelperEvalFilterFn = unsafe extern "C" fn(
+        filter: *const c_char,
+        packet: *const c_void,
+        packet_len: u32,
+        addr: *const WinDivertAddress,
+    ) -> i32;
     pub type WinDivertSetParamFn =
         unsafe extern "C" fn(handle: *mut c_void, param: u32, value: u64) -> i32;
     pub type WinDivertShutdownFn = unsafe extern "C" fn(handle: *mut c_void, how: u32) -> i32;
@@ -576,6 +629,10 @@ mod loader {
         pub set_param: Option<WinDivertSetParamFn>,
         pub shutdown: WinDivertShutdownFn,
         pub close: WinDivertCloseFn,
+        #[cfg(all(test, has_embedded_windivert))]
+        pub compile_filter: WinDivertHelperCompileFilterFn,
+        #[cfg(all(test, has_embedded_windivert))]
+        pub eval_filter: WinDivertHelperEvalFilterFn,
     }
 
     unsafe impl Send for WinDivertApi {}
@@ -584,6 +641,10 @@ mod loader {
     impl WinDivertApi {
         pub fn load() -> Result<Self, (ErrorCode, i32)> {
             let lock = ensure_verified_windivert_locked().map_err(|c| (c, 0))?;
+            Self::load_locked(lock)
+        }
+
+        pub(super) fn load_locked(lock: VerifiedWinDivertLock) -> Result<Self, (ErrorCode, i32)> {
             unsafe {
                 let mut dll: Vec<u16> = lock
                     .dll_path
@@ -641,6 +702,13 @@ mod loader {
                     set_param,
                     shutdown: sym!(c"WinDivertShutdown", WinDivertShutdownFn),
                     close: sym!(c"WinDivertClose", WinDivertCloseFn),
+                    #[cfg(all(test, has_embedded_windivert))]
+                    compile_filter: sym!(
+                        c"WinDivertHelperCompileFilter",
+                        WinDivertHelperCompileFilterFn
+                    ),
+                    #[cfg(all(test, has_embedded_windivert))]
+                    eval_filter: sym!(c"WinDivertHelperEvalFilter", WinDivertHelperEvalFilterFn),
                 })
             }
         }
@@ -724,23 +792,10 @@ impl WindowsPacketEngine {
             (code, detail)
         })?);
 
-        // v0.5.0 ZERO-JITTER KERNEL BYTECODE FILTER:
-        // Captures TLS SYN + ClientHello (including multi-segment Post-Quantum X25519MLKEM768),
-        // HTTP verbs/3xx redirects, DNS (53), rogue DoT (853), QUIC (443), Discord IP Discovery (74B),
-        // STUN Binding (0x2112A442), and Roblox RakNet while keeping download ACKs in kernel!
-        let kernel_fast_filter = CString::new(
-            "not loopback and ((outbound and ((tcp.DstPort == 443 and ((tcp.Syn and not tcp.Ack) or (tcp.PayloadLength > 0 and not (tcp.PayloadLength >= 5 and tcp.Payload[0] == 0x17 and tcp.Payload[1] == 0x03 and tcp.Payload[2] >= 0x01 and tcp.Payload[2] <= 0x04)))) or (tcp.DstPort == 80 and ((tcp.Syn and not tcp.Ack) or (tcp.PayloadLength >= 16 and (tcp.Payload[0] == 0x47 or tcp.Payload[0] == 0x50 or tcp.Payload[0] == 0x48 or tcp.Payload[0] == 0x44 or tcp.Payload[0] == 0x4F)))) or udp.DstPort == 53 or tcp.DstPort == 53 or tcp.DstPort == 853 or udp.DstPort == 443 or (udp.DstPort >= 10000 and udp.PayloadLength == 74 and udp.Payload[0] == 0x00 and udp.Payload[1] == 0x01 and udp.Payload[2] == 0x00 and udp.Payload[3] == 0x46) or ((udp.DstPort >= 10000 or udp.DstPort == 3478 or udp.DstPort == 5349 or udp.DstPort == 1400 or (udp.DstPort >= 596 and udp.DstPort <= 599)) and udp.PayloadLength >= 20 and udp.Payload[0] == 0x00 and udp.Payload[1] == 0x01 and udp.Payload[4] == 0x21 and udp.Payload[5] == 0x12 and udp.Payload[6] == 0xA4 and udp.Payload[7] == 0x42) or (udp.DstPort >= 49152 and udp.PayloadLength >= 17 and udp.Payload[0] == 0x05 and udp.Payload[1] == 0x00 and udp.Payload[2] == 0xFF and udp.Payload[3] == 0xFF and udp.Payload[4] == 0x00 and udp.Payload[5] == 0xFE))) or (inbound and ((tcp.SrcPort == 443 and (tcp.Syn or tcp.Rst or tcp.Fin or (tcp.PayloadLength >= 6 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x02))) or (tcp.SrcPort == 80 and (tcp.Syn or tcp.Rst or tcp.Fin or (tcp.PayloadLength >= 16 and tcp.Payload[0] == 0x48 and tcp.Payload[1] == 0x54 and tcp.Payload[2] == 0x54 and tcp.Payload[3] == 0x50 and tcp.Payload[9] == 0x33))))))",
-        )
-        .map_err(|_| (ErrorCode::InternalError, "WinDivert filtre derleme hatası.".into()))?;
-        let fallback_filter = CString::new(
-            "not loopback and ((outbound and (tcp.DstPort == 443 or tcp.DstPort == 80 or udp.DstPort == 53 or tcp.DstPort == 53 or tcp.DstPort == 853 or udp.DstPort == 443 or udp.DstPort == 3478 or udp.DstPort == 5349 or udp.DstPort == 1400 or (udp.DstPort >= 596 and udp.DstPort <= 599))) or (inbound and (tcp.SrcPort == 443 or tcp.SrcPort == 80) and (tcp.Syn or tcp.Rst or tcp.Fin)))",
-        )
-        .map_err(|_| (ErrorCode::InternalError, "WinDivert yedek filtre derleme hatası.".into()))?;
-
         let open_with_fallback = |api_ref: &loader::WinDivertApi| -> *mut c_void {
-            let mut h = unsafe { (api_ref.open)(kernel_fast_filter.as_ptr(), 0, 0, 0) };
+            let mut h = unsafe { (api_ref.open)(PRIMARY_PACKET_FILTER.as_ptr(), 0, 0, 0) };
             if loader::WinDivertApi::is_invalid_handle(h) {
-                h = unsafe { (api_ref.open)(fallback_filter.as_ptr(), 0, 0, 0) };
+                h = unsafe { (api_ref.open)(FALLBACK_PACKET_FILTER.as_ptr(), 0, 0, 0) };
             }
             h
         };
@@ -2000,6 +2055,106 @@ mod tests {
         build_ipv4_udp_packet, ipv4_header_checksum, parse_client_hello, tcp_checksum_ipv4,
         ParsedTcp, PlatformCapabilities,
     };
+
+    #[cfg(all(windows, has_embedded_windivert))]
+    #[test]
+    fn native_windivert_filter_accepts_handshakes_and_skips_tls_application_data() {
+        let dll_dir = std::path::Path::new(env!("TULPAR_EMBED_DLL"))
+            .parent()
+            .unwrap();
+        let lock = crate::integrity::verify_and_lock_in_dir(dll_dir).unwrap();
+        let api = loader::WinDivertApi::load_locked(lock).unwrap();
+        let mut compiled = [0; 8192];
+        for (name, filter) in [
+            ("fallback", FALLBACK_PACKET_FILTER),
+            ("primary", PRIMARY_PACKET_FILTER),
+        ] {
+            let mut error = std::ptr::null();
+            let mut pos = 0;
+            let ok = unsafe {
+                (api.compile_filter)(
+                    filter.as_ptr(),
+                    0,
+                    compiled.as_mut_ptr(),
+                    compiled.len() as u32,
+                    &mut error,
+                    &mut pos,
+                )
+            };
+            if ok == 0 {
+                let detail = if error.is_null() {
+                    "unknown error".into()
+                } else {
+                    unsafe { CStr::from_ptr(error) }.to_string_lossy()
+                };
+                panic!("{name} filter rejected at {pos}: {detail}");
+            }
+        }
+
+        let local = Ipv4Addr::new(192, 0, 2, 1);
+        let remote = Ipv4Addr::new(198, 51, 100, 2);
+        let mut outbound = WinDivertAddress::default();
+        outbound.set_outbound();
+        let inbound = WinDivertAddress::default();
+        let matches = |packet: &[u8], addr: &WinDivertAddress| unsafe {
+            (api.eval_filter)(
+                compiled.as_ptr(),
+                packet.as_ptr().cast(),
+                packet.len() as u32,
+                addr,
+            ) != 0
+        };
+
+        let game_handshake = [
+            0x05, 0x00, 0xff, 0xff, 0x00, 0xfe, 0xfe, 0xfe, 0xfe, 0xfd, 0xfd, 0xfd, 0xfd,
+            0x12, 0x34, 0x56, 0x78,
+        ];
+        let game_udp = build_ipv4_udp_packet(local, remote, 55000, 53120, 64, &game_handshake);
+        assert!(matches(&game_udp, &outbound), "game handshake must reach TULPAR");
+
+        let server_hello = build_ipv4_tcp_packet(
+            remote,
+            local,
+            443,
+            55000,
+            1,
+            1,
+            ParsedTcp::ACK | ParsedTcp::PSH,
+            65535,
+            64,
+            1,
+            &[],
+            &[0x16, 0x03, 0x03, 0, 4, 0x02, 0, 0, 0],
+        );
+        assert!(matches(&server_hello, &inbound), "ServerHello must reach TULPAR");
+
+        let outgoing_https = |payload: &[u8]| {
+            build_ipv4_tcp_packet(
+                local,
+                remote,
+                55000,
+                443,
+                1,
+                1,
+                ParsedTcp::ACK | ParsedTcp::PSH,
+                65535,
+                64,
+                1,
+                &[],
+                payload,
+            )
+        };
+        let client_hello = outgoing_https(&sample_tls_client_hello("www.roblox.com"));
+        assert!(matches(&client_hello, &outbound), "ClientHello must reach TULPAR");
+        assert!(
+            matches(&outgoing_https(&[0x17, 0x03, 0x03]), &outbound),
+            "short TCP payload must reach TULPAR"
+        );
+        assert!(
+            !matches(&outgoing_https(&[0x17, 0x03, 0x03, 0, 1, 0]), &outbound),
+            "TLS application data should stay in the kernel"
+        );
+    }
 
     fn sample_tls_client_hello(sni: &str) -> Vec<u8> {
         let sni_bytes = sni.as_bytes();

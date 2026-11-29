@@ -83,7 +83,7 @@ fn open_read_locked(path: &Path) -> io::Result<File> {
     opts.open(path)
 }
 
-fn verify_and_lock_in_dir(app_dir: &Path) -> Result<VerifiedWinDivertLock, ErrorCode> {
+pub(crate) fn verify_and_lock_in_dir(app_dir: &Path) -> Result<VerifiedWinDivertLock, ErrorCode> {
     if is_reparse_point(app_dir) {
         return Err(ErrorCode::DriverIntegrityFailed);
     }
